@@ -492,25 +492,40 @@ class SharedUbusDataManager:
         # Then get DHCP mappings (will not override ethers entries)
         try:
             if dhcp_software == "dnsmasq":
-                # Get dnsmasq lease file location
+                # Get dnsmasq lease file locations
+                _LOGGER.debug("Fetching dnsmasq leasefiles")
                 result = await client.get_uci_config("dhcp", "dnsmasq")
+                leasefiles = set()
+                _LOGGER.debug("dnsmasq leasefile UCI config result: %s", result)
                 if result and "values" in result:
-                    values = result["values"].values()
-                    leasefile = next(iter(values), {}).get("leasefile", "/tmp/dhcp.leases")
+                    for section in result["values"].values():
+                        leasefile = section.get("leasefile", "/tmp/dhcp.leases")
+                        _LOGGER.debug("Found dnsmasq leasefile: %s", leasefile)
+                        leasefiles.add(leasefile)
 
-                    # Read lease file
-                    lease_result = await client.file_read(leasefile)
-                    if lease_result and "data" in lease_result:
-                        for line in lease_result["data"].splitlines():
-                            hosts = line.split(" ")
-                            if len(hosts) >= 4:
-                                mac_upper = hosts[1].upper()
-                                # Only add if not already in mac2name (ethers has priority)
-                                if mac_upper not in mac2name:
-                                    mac2name[mac_upper] = {
-                                        "hostname": hosts[3],
-                                        "ip": hosts[2],
-                                    }
+                # If no config found, try default
+                if not leasefiles:
+                    leasefiles.add("/tmp/dhcp.leases")
+
+                for leasefile in leasefiles:
+                    _LOGGER.debug("Processing dnsmasq leasefile: %s", leasefile)
+                    try:
+                        # Read lease file
+                        lease_result = await client.file_read(leasefile)
+                        if lease_result and "data" in lease_result:
+                            _LOGGER.debug("Reading leases from %s", leasefile)
+                            for line in lease_result["data"].splitlines():
+                                hosts = line.split(" ")
+                                if len(hosts) >= 4:
+                                    mac_upper = hosts[1].upper()
+                                    # Only add if not already in mac2name (ethers has priority)
+                                    if mac_upper not in mac2name:
+                                        mac2name[mac_upper] = {
+                                            "hostname": hosts[3],
+                                            "ip": hosts[2],
+                                        }
+                    except Exception as exc:
+                        _LOGGER.debug("Error reading leasefile %s: %s", leasefile, exc)
             elif dhcp_software == "odhcpd":
                 # Get odhcpd leases
                 result = await client.get_dhcp_method("ipv4leases")
