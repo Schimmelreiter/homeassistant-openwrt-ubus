@@ -247,6 +247,12 @@ class _FakeDeviceRegistry:
                 return device
         return None
 
+    def async_get_device_by_identifier(self, identifier, config_entry_id):
+        return self.async_get_device({identifier})
+
+    def async_get(self, device_id):
+        return self.devices.get(device_id)
+
     def async_remove_device(self, device_id: str):
         self.removed.append(device_id)
         self.devices.pop(device_id, None)
@@ -309,6 +315,7 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
             ]
         )
         entry = SimpleNamespace(
+            entry_id="entry-1",
             data={
                 integration.CONF_HOST: "router",
                 integration.CONF_ENABLE_SYSTEM_SENSORS: True,
@@ -320,11 +327,14 @@ class RegressionTests(unittest.IsolatedAsyncioTestCase):
         )
 
         old_async_get = integration.dr.async_get
+        old_entries = integration.dr.async_entries_for_config_entry
         integration.dr.async_get = lambda hass: registry
+        integration.dr.async_entries_for_config_entry = lambda reg, entry_id: list(reg.devices.values())
         try:
             await integration._cleanup_disabled_sensor_devices(SimpleNamespace(), entry)
         finally:
             integration.dr.async_get = old_async_get
+            integration.dr.async_entries_for_config_entry = old_entries
 
         self.assertIn("ap", registry.removed)
         self.assertNotIn("eth", registry.removed)
