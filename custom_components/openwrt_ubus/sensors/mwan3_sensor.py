@@ -196,6 +196,15 @@ async def async_setup_entry(
     coordinator.known_interfaces = set()
     coordinator.known_policies = set()
     coordinator.async_add_entities = async_add_entities
+    # Unique ids handed to Home Assistant in this setup: the update listener and the
+    # initial creation can both see the same interfaces right after the first refresh
+    coordinator.added_unique_ids = set()
+
+    def _add_once(entities: list) -> None:
+        fresh = [e for e in entities if e.unique_id not in coordinator.added_unique_ids]
+        coordinator.added_unique_ids.update(e.unique_id for e in fresh)
+        if fresh:
+            async_add_entities(fresh, True)
 
     # Add update listener for dynamic interface creation
     async def _handle_coordinator_update_async():
@@ -253,7 +262,7 @@ async def async_setup_entry(
 
             # Add new entities only if there are any
             if new_entities:
-                async_add_entities(new_entities, True)
+                _add_once(new_entities)
                 _LOGGER.debug("Added %d new MWAN3 interface entities", len(new_entities))
 
         # Handle new policies
@@ -302,7 +311,7 @@ async def async_setup_entry(
 
             # Add new policy entities only if there are any
             if new_policy_entities:
-                async_add_entities(new_policy_entities, True)
+                _add_once(new_policy_entities)
                 _LOGGER.debug("Added %d new MWAN3 policy entities", len(new_policy_entities))
 
     # Create sync wrapper for async coordinator update handler
@@ -368,7 +377,7 @@ async def async_setup_entry(
 
     # Add all initial entities
     if initial_entities:
-        async_add_entities(initial_entities, True)
+        _add_once(initial_entities)
         _LOGGER.info(
             "Created %d initial MWAN3 entities (%d interfaces, %d policies)",
             len(initial_entities),
