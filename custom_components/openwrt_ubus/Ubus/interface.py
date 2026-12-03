@@ -79,6 +79,7 @@ class Ubus:
         self.debug_api = API_DEF_DEBUG
         self.session_id: str | None = None
         self.session_expire = 0
+        self._session_timeout = 300
         self._session_created_internally = False
         self._connect_lock = asyncio.Lock()
 
@@ -270,6 +271,11 @@ class Ubus:
                             _append_result(ConnectionError(f"Unexpected API call result format: {result}"))
                     else:
                         _append_result(result)
+            # Any successful batch call resets rpcd's inactivity timer, so
+            # refresh our local expiry tracking by the same amount as login.
+            if self.session_id:
+                self.session_expire = time.time() + self._session_timeout
+
             return results
         else:
             raise ConnectionError(f"Unexpected API response format: {responses}")
@@ -347,7 +353,8 @@ class Ubus:
         )
         if login and API_UBUS_RPC_SESSION in login:
             self.session_id = login[API_UBUS_RPC_SESSION]
-            self.session_expire = time.time() + int(login[API_UBUS_RPC_SESSION_EXPIRES])
+            self._session_timeout = int(login[API_UBUS_RPC_SESSION_EXPIRES])
+            self.session_expire = time.time() + self._session_timeout
         else:
             self.session_id = None
 
