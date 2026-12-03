@@ -23,7 +23,7 @@ from homeassistant.const import (
     UnitOfTime,
     UnitOfTemperature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -315,8 +315,10 @@ class SystemInfoSensor(CoordinatorEntity, SensorEntity):
         self._host = coordinator.data_manager.entry.data[CONF_HOST]
         self._attr_unique_id = f"{self._host}_{description.key}"
         self._attr_has_entity_name = True
-        self.cpu_idle = None
-        self.cpu_total = None
+        self.cpu_idle: int | None = None
+        self.cpu_total: int | None = None
+        self._cpu_usage_value: float | None = None  # Cached result computed on coordinator update
+        self._last_system_stat: str | None = None  # Last raw /proc/stat seen; skip delta when unchanged (safety net)
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -346,6 +348,87 @@ class SystemInfoSensor(CoordinatorEntity, SensorEntity):
             sw_version=board_system,  # Use system info as software version
         )
 
+    async def async_added_to_hass(self) -> None:
+        """Pre-populate the CPU baseline from initial coordinator data.
+
+        CoordinatorEntity.async_added_to_hass only calls async_write_ha_state(),
+        not _handle_coordinator_update(), so our override never runs with the
+        initial data. Without this, the sequence is:
+
+          T=0  (entity add)  : cpu_idle = None  (no baseline)
+          T=N  (1st update)  : _compute_cpu_usage() → stores baseline, _cpu_usage_value = None
+          T=2N (2nd update)  : _compute_cpu_usage() → delta computed, first real value
+
+        Resulting in the first CPU % appearing at 2× scan_interval. By pre-populating
+        the baseline here, the timeline becomes:
+
+          T=0  (entity add)  : _compute_cpu_usage() → stores baseline
+          T=N  (1st update)  : _compute_cpu_usage() → delta computed, first real value
+        """
+        await super().async_added_to_hass()
+        if (
+            self.entity_description.key == "cpu_usage"
+            and self.coordinator.data
+            and self.cpu_idle is None  # Guard: skip if baseline was already stored
+        ):
+            self._compute_cpu_usage()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Handle updated data from coordinator.
+
+        Overridden to ensure the CPU usage delta is computed exactly once per
+        new data delivery — native_value is a property that HA can call multiple
+        times per cycle, so computing the delta there caused alternating
+        None → value → None cycles (delta was T-T = 0 on the second call).
+        """
+        if self.entity_description.key == "cpu_usage":
+            self._compute_cpu_usage()
+        super()._handle_coordinator_update()
+
+    def _compute_cpu_usage(self) -> None:
+        """Compute CPU usage from /proc/stat delta. Called once per coordinator update.
+
+        The coordinator and the _should_update throttle both use the same interval,
+        so epsilon timing can cause every other coordinator cycle to return *cached*
+        (identical) /proc/stat data. Computing a delta on identical data gives
+        cpu_total_delta == 0 → None, producing the alternating Unknown/value pattern.
+
+        We guard against this by storing the last raw string and skipping
+        recomputation when the data hasn't actually changed, preserving the last
+        good _cpu_usage_value until a genuinely new reading arrives.
+        """
+        if not self.coordinator.data:
+            return
+        system_stat_raw = self.coordinator.data.get("system_stat", {}).get("data", "")
+
+        # Skip if /proc/stat content is unchanged (throttle cache hit) — keep last good value
+        if system_stat_raw == self._last_system_stat:
+            return
+        self._last_system_stat = system_stat_raw
+
+        cpu_line = next(
+            (line for line in system_stat_raw.splitlines() if line.startswith("cpu ")),
+            "",
+        )
+        cpu_data = cpu_line.split()[1:]
+        if len(cpu_data) < 10:
+            return  # Leave _cpu_usage_value unchanged (don't reset on transient error)
+        cpu_data_int = [int(v) for v in cpu_data]
+        cpu_idle = cpu_data_int[3] + cpu_data_int[4]
+        cpu_total = sum(cpu_data_int)
+        if self.cpu_idle is not None and self.cpu_total is not None:
+            cpu_total_delta = cpu_total - self.cpu_total
+            cpu_idle_delta = cpu_idle - self.cpu_idle
+            self._cpu_usage_value = (
+                round((1.0 - cpu_idle_delta / cpu_total_delta) * 100)
+                if cpu_total_delta > 0
+                else None
+            )
+        # else: first reading — no previous sample yet, leave _cpu_usage_value as None
+        self.cpu_idle = cpu_idle
+        self.cpu_total = cpu_total
+
     @property
     def native_value(self) -> Any:
         """Return the value reported by the sensor."""
@@ -371,25 +454,8 @@ class SystemInfoSensor(CoordinatorEntity, SensorEntity):
                 load_map = {"load_1": 0, "load_5": 1, "load_15": 2}
                 return round(load[load_map[key]] / 65536.0, 2) if key in load_map else None
         elif key == "cpu_usage":
-            system_stat = self.coordinator.data.get("system_stat", {}).get("data", "")
-            cpu_data = next(
-                (line for line in system_stat.splitlines() if line.startswith("cpu ")),
-                "",
-            ).split()[1:]
-            cpu_data = [int(value) for value in cpu_data]
-            if len(cpu_data) < 10:
-                return None
-            cpu_idle = cpu_data[3] + cpu_data[4]
-            cpu_total = sum(cpu_data)
-            if self.cpu_idle is None or self.cpu_total is None:
-                cpu_usage = None
-            else:
-                cpu_idle_delta = cpu_idle - self.cpu_idle
-                cpu_total_delta = cpu_total - self.cpu_total
-                cpu_usage = round((1.0 - cpu_idle_delta / cpu_total_delta) * 100) if cpu_total_delta > 0 else None
-            self.cpu_total = cpu_total
-            self.cpu_idle = cpu_idle
-            return cpu_usage
+            # Delta already computed in _handle_coordinator_update; just return cache.
+            return self._cpu_usage_value
         elif key.startswith("memory_"):
             memory = system_info.get("memory", {})
             if key == "memory_total":
