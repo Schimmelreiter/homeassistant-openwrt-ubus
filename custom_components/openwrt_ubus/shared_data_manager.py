@@ -60,6 +60,9 @@ class SharedUbusDataManager:
         self._data_cache: Dict[str, Dict[str, Any]] = {}
         self._last_update: Dict[str, datetime] = {}
         self._interface_to_ssid = {}  # Cache for interface->SSID mapping
+        self._mac2name_cache: Dict[str, Dict[str, str]] = {}  # Cache for MAC->name mapping
+        self._mac2name_last_update: datetime | None = None  # Timestamp of last mac2name fetch
+        self._mac2name_ttl = timedelta(minutes=5)  # How long to cache mac2name (matches dhcp_leases throttle)
 
         # Get timeout values from configuration (priority: options > data > default)
         system_timeout = entry.options.get(
@@ -87,25 +90,37 @@ class SharedUbusDataManager:
             entry.data.get(CONF_MWAN3_SENSOR_TIMEOUT, DEFAULT_MWAN3_SENSOR_TIMEOUT),
         )
 
+        # Minimum interval for file.* calls to mitigate the rpcd memory leak
+        # (OpenWrt issue #20747). Any file.read/file.exec call to rpcd leaks memory;
+        # throttling reduces total allocations. 5 minutes is the floor for all
+        # file-subsystem callers. Non-file system/uci calls are kept at their
+        # configured timeouts since they use native ubus methods that are less leaky.
+        _file_throttle = timedelta(minutes=5)
+
         self._update_intervals: Dict[str, timedelta] = {
             "system_info": timedelta(seconds=system_timeout),
-            "system_stat": timedelta.min,  # /proc/stat changes very frequently
+            # file.read /proc/stat — kept at system_timeout because CPU usage sensor
+            # needs frequent data to compute meaningful delta readings.
+            "system_stat": timedelta(seconds=system_timeout),
             "system_board": timedelta(seconds=system_timeout * 2),  # Board info changes less frequently
             "qmodem_info": timedelta(seconds=qmodem_timeout),
             "mwan3_status": timedelta(seconds=mwan3_timeout),
             "device_statistics": timedelta(seconds=sta_timeout),
-            "dhcp_leases": timedelta(seconds=sta_timeout),
+            "dhcp_leases": _file_throttle,  # file.read /tmp/dhcp.leases
             "hostapd_clients": timedelta(seconds=sta_timeout),
             "iwinfo_stations": timedelta(seconds=sta_timeout),
             "ap_info": timedelta(seconds=ap_timeout),
-            "service_status": timedelta(seconds=service_timeout),  # Use configured service timeout
+            "service_status": timedelta(seconds=service_timeout),
             "hostapd_available": timedelta(minutes=30),  # Very long cache - hostapd availability rarely changes
-            "conntrack_count": timedelta(seconds=system_timeout),  # Connection tracking count
-            "system_temperatures": timedelta(seconds=system_timeout),  # System temperature sensors
-            "dhcp_clients_count": timedelta(seconds=sta_timeout),  # DHCP clients count
-            "network_devices": timedelta(seconds=system_timeout),  # Network device status
-            "wired_devices": timedelta(seconds=sta_timeout),  # Wired device tracking
-            "nlbwmon_top_hosts": timedelta(seconds=60),  # Per-host bandwidth usage via nlbwmon
+            # file.read /proc/.../nf_conntrack_count — not time-critical, heavily throttled
+            "conntrack_count": _file_throttle,
+            # file.list /sys/class/hwmon + file.read ×2 per sensor — temperature changes slowly,
+            # and this fires N+1 file.* calls per poll so we throttle more aggressively.
+            "system_temperatures": timedelta(minutes=2),
+            "dhcp_clients_count": _file_throttle,  # Derived from mac2name cache, no extra file_read
+            "network_devices": timedelta(seconds=system_timeout),  # Native system.* call, OK at system_timeout
+            "wired_devices": _file_throttle,  # file.exec ip neigh ×2
+            "nlbwmon_top_hosts": _file_throttle,  # file.exec nlbwmon
         }
         self._update_locks: Dict[str, asyncio.Lock] = {key: asyncio.Lock() for key in self._update_intervals}
 
@@ -492,7 +507,22 @@ class SharedUbusDataManager:
             raise UpdateFailed(f"Error fetching iwinfo data: {exc}")
 
     async def _get_mac2name_mapping(self, dhcp_software: str) -> Dict[str, Dict[str, str]]:
-        """Generate MAC to name/IP mapping based on DHCP server."""
+        """Generate MAC to name/IP mapping based on DHCP server.
+
+        Results are cached for _mac2name_ttl (5 min) to avoid hammering rpcd's
+        file_read/file_exec on every 30-second poll cycle, which was causing a
+        steady memory leak on the main router (rpcd does not fully free the
+        file-read buffer on every call).
+        """
+        now = datetime.now()
+        if (
+            self._mac2name_last_update is not None
+            and now - self._mac2name_last_update < self._mac2name_ttl
+            and self._mac2name_cache
+        ):
+            _LOGGER.debug("mac2name: returning cached mapping (%d entries)", len(self._mac2name_cache))
+            return self._mac2name_cache
+
         mac2name = {}
         client = await self._get_ubus_client()
 
@@ -550,6 +580,10 @@ class SharedUbusDataManager:
             else:
                 _LOGGER.debug("Failed to get DHCP MAC to name mapping: %s", exc)
 
+        # Update cache
+        self._mac2name_cache = mac2name
+        self._mac2name_last_update = datetime.now()
+        _LOGGER.debug("mac2name: fetched fresh mapping (%d entries)", len(mac2name))
         return mac2name
 
     async def _fetch_conntrack_count(self) -> Dict[str, Any]:
@@ -573,14 +607,32 @@ class SharedUbusDataManager:
             raise UpdateFailed(f"Error fetching system temperatures: {exc}")
 
     async def _fetch_dhcp_clients_count(self) -> Dict[str, Any]:
-        """Fetch DHCP clients count."""
+        """Fetch DHCP clients count.
+
+        Derives the count from the mac2name cache (refreshed every 5 min) rather
+        than making a separate file_read("/tmp/dhcp.leases") call.  On routers
+        without a DHCP server the cache will be empty and the count will be 0,
+        matching the previous behaviour.
+        """
+        # If the cache is populated, derive count from it without any rpcd call
+        if self._mac2name_last_update is not None and self._mac2name_cache:
+            count = len(self._mac2name_cache)
+            _LOGGER.debug("dhcp_clients_count: %d (from mac2name cache, no file_read)", count)
+            return {"dhcp_clients_count": count}
+
+        # Cache is cold (first call or after a reload) — populate it first via the
+        # regular mac2name fetch which will set _mac2name_cache as a side-effect.
+        # We need dhcp_software to know which parser to use; default to dnsmasq.
         client = await self._get_ubus_client()
         try:
-            clients_count = await client.get_dhcp_clients_count()
-            return {"dhcp_clients_count": clients_count}
-        except Exception as exc:
-            _LOGGER.error("Error fetching DHCP clients count: %s", exc)
-            raise UpdateFailed(f"Error fetching DHCP clients count: {exc}")
+            dhcp_software = await client.get_uci_config("dhcp", "dnsmasq")
+            sw = "dnsmasq" if dhcp_software else "odhcpd"
+        except Exception:
+            sw = "dnsmasq"
+        await self._get_mac2name_mapping(sw)
+        count = len(self._mac2name_cache)
+        _LOGGER.debug("dhcp_clients_count: %d (after cold-start mac2name fetch)", count)
+        return {"dhcp_clients_count": count}
 
     async def _fetch_network_devices(self) -> Dict[str, Any]:
         """Fetch network device status."""
@@ -1127,6 +1179,9 @@ class SharedUbusDataManager:
         else:
             self._data_cache.clear()
             self._last_update.clear()
+            # Also clear the mac2name cache so the next poll fetches fresh DHCP data
+            self._mac2name_cache = {}
+            self._mac2name_last_update = None
 
     async def force_reconnect_all_clients(self):
         """Force reconnection of all ubus clients (for testing/debugging)."""
