@@ -634,6 +634,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if "device_kick_coordinators" in hass.data[DOMAIN]:
             hass.data[DOMAIN]["device_kick_coordinators"].pop(entry.entry_id, None)
 
+        # Forget this router for cross-router lookups, so a reload does not keep
+        # searching its old coordinator, and let another router take over the
+        # kick buttons this entry provided.
+        hass.data[DOMAIN].get("tracker_coordinators", {}).pop(entry.entry_id, None)
+        live_kick_buttons = hass.data[DOMAIN].get("live_kick_buttons", {})
+        for button_id in [b for b, owner in live_kick_buttons.items() if owner == entry.entry_id]:
+            live_kick_buttons.pop(button_id)
+
         # Clean up entry-specific availability data
         availability = hass.data[DOMAIN].get("availability")
         if isinstance(availability, dict):
