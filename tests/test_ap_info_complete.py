@@ -26,11 +26,20 @@ def test_ap_without_channel_takes_it_from_the_backhaul_on_the_same_radio() -> No
     assert other["htmode"] == "VHT80"  # untouched
 
 
-def test_ap_with_its_own_channel_is_left_alone() -> None:
-    ap = {"phy": "phy0", "channel": 1, "htmode": "NOHT"}  # a real legacy-only AP
-    sta = {"phy": "phy0", "channel": 11, "htmode": "HT20"}
+def test_ap_with_channel_but_no_ht_mode_takes_the_radio_ht_mode() -> None:
+    ap = {"phy": "phy0", "channel": 11, "htmode": "NOHT"}
+    sta = {"phy": "phy0", "channel": 11, "htmode": "HT20", "frequency": 2462}
     data = {"phy0-ap0": ap}
-    _complete_ap_info(data, [sta, ap])
+    _complete_ap_info(data, [ap, sta])
+    assert (ap["channel"], ap["htmode"]) == (11, "HT20")
+
+
+def test_legacy_radio_stays_legacy() -> None:
+    """When no interface on the radio reports an HT mode, NOHT is real."""
+    ap = {"phy": "phy0", "channel": 1, "htmode": "NOHT"}
+    sta = {"phy": "phy0", "channel": 1, "htmode": "NOHT"}
+    data = {"phy0-ap0": ap}
+    _complete_ap_info(data, [ap, sta])
     assert (ap["channel"], ap["htmode"]) == (1, "NOHT")
 
 
