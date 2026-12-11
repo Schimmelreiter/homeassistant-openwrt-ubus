@@ -572,6 +572,15 @@ async def async_setup_entry(
                 if mapping and _has_required_data(device_data, mapping.data_keys):
                     initial_entities.append(DeviceStatisticsSensor(coordinator, description, mac_address))
 
+    # Sensors of devices that are not on this router right now. With the uniqueid
+    # method a sensor stays with the entry that created it while the device roams
+    # to another router; it then reads the device from that router's coordinator.
+    # The new-device handler below skips a device whose sensor is already in the
+    # registry, so without this the sensor was never created again after a
+    # restart and stayed "unavailable" for as long as the device was elsewhere.
+    initial_entities.extend(
+        _registered_sensors(hass, entry, coordinator, {e.unique_id for e in initial_entities})
+    )
     # Add initial entities if any
     if initial_entities:
         async_add_entities(initial_entities, True)
@@ -587,6 +596,32 @@ async def async_setup_entry(
 
     # Return the coordinator for the main sensor module to track
     return coordinator
+
+
+def _registered_sensors(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    coordinator: SharedDataUpdateCoordinator,
+    known_unique_ids: set[str],
+) -> list[DeviceStatisticsSensor]:
+    """Recreate the STA sensors this entry has in the entity registry."""
+    host = entry.data[CONF_HOST]
+    prefix = "sensor_" if coordinator.tracking_method == "uniqueid" else f"{host}_sensor_"
+    descriptions = {d.key: d for d in SENSOR_DESCRIPTIONS}
+    entities = []
+    for reg in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id):
+        unique_id = reg.unique_id or ""
+        if reg.domain != "sensor" or reg.disabled_by or unique_id in known_unique_ids or not unique_id.startswith(prefix):
+            continue
+        rest = unique_id[len(prefix):]
+        mac_address, _, key = rest[:17], rest[17:18], rest[18:]
+        if len(mac_address) != 17 or mac_address.count(":") != 5 or key not in descriptions:
+            continue
+        entities.append(DeviceStatisticsSensor(coordinator, descriptions[key], mac_address))
+        coordinator.known_devices.add(mac_address)
+    if entities:
+        _LOGGER.debug("Recreated %d STA sensors of devices not on %s right now", len(entities), host)
+    return entities
 
 
 class DeviceStatisticsSensor(CoordinatorEntity, SensorEntity):

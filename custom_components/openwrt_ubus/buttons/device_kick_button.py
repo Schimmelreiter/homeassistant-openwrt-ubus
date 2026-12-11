@@ -381,6 +381,31 @@ class DeviceKickButton(CoordinatorEntity[SharedDataUpdateCoordinator], ButtonEnt
         """Get current device info from the router the device is connected to."""
         return self._find_device()[0]
 
+    def _device_name(self, device_info: dict) -> str | None:
+        """Name of the device: its DHCP/ethers hostname from any router, else its IP.
+
+        An access point has no DHCP leases, so its own data only holds the MAC as
+        hostname; the router that serves DHCP knows the real name.
+        """
+        mac_upper = self._device_mac.upper()
+        plain = {mac_upper, mac_upper.replace(":", ""), self._device_mac, self._device_mac.replace(":", ""), "*", ""}
+        candidates = [device_info.get("hostname")]
+        hass = getattr(self, "hass", None)
+        if hass is not None:
+            for key, manager in hass.data.get(DOMAIN, {}).items():
+                if str(key).startswith("data_manager_"):
+                    known = (getattr(manager, "_mac2name_cache", None) or {}).get(mac_upper) or {}
+                    candidates.append(known.get("hostname"))
+        for name in candidates:
+            if name and str(name) not in plain:
+                return str(name).split(".")[0] if "." in str(name) else str(name)
+        if self._initial_device_name and str(self._initial_device_name) not in plain and not str(self._initial_device_name).startswith("Device "):
+            return str(self._initial_device_name)
+        ip_address = device_info.get("ip_address")
+        if ip_address and ip_address != "Unknown IP":
+            return ip_address
+        return None
+
     @staticmethod
     def _host_of(coordinator: SharedDataUpdateCoordinator) -> str:
         """Return the router host a coordinator belongs to."""
@@ -444,6 +469,10 @@ class DeviceKickButton(CoordinatorEntity[SharedDataUpdateCoordinator], ButtonEnt
             "identifiers": {(DOMAIN, self._device_mac)},
             "connections": {("mac", self._device_mac)},
         }
+        # Without a name, Home Assistant names a device it creates after the config
+        # entry, so a device first seen on an access point became "OpenWrt ubus <AP>".
+        if name := self._device_name(device_info):
+            device_info_dict["name"] = name
 
         # For uniqueid tracking, don't set via_device since device can roam between APs
         # For combined tracking, set via_device to local AP
