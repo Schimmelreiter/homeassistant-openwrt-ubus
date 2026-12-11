@@ -1,11 +1,14 @@
 """Client for the OpenWrt ubus API."""
 import asyncio
+import ipaddress
 import json
 import logging
+import socket
 import time
-from typing import Any
+from typing import Any, Callable
 
 import aiohttp
+from yarl import URL
 
 from .const import (
     API_DEF_DEBUG,
@@ -30,6 +33,30 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Last address each router/AP host name resolved to. Used when name resolution
+# fails (for example while Home Assistant's DNS plugin has lost the router as
+# upstream and answers NXDOMAIN for local names), so the routers stay reachable.
+KNOWN_ADDRESSES: dict[str, str] = {}
+# Called with (host, address) when a new address is learned (persisted by __init__).
+ADDRESS_LISTENERS: list[Callable[[str, str], None]] = []
+_ADDRESS_RECHECK = 600
+
+
+def _is_name_resolution_error(err: BaseException) -> bool:
+    """Return True if the connection failed because the host name did not resolve."""
+    dns_error = getattr(aiohttp, "ClientConnectorDNSError", None)
+    if dns_error is not None and isinstance(err, dns_error):
+        return True
+    return isinstance(getattr(err, "os_error", None), socket.gaierror)
+
+
+def _is_ip_literal(host: str | None) -> bool:
+    try:
+        ipaddress.ip_address(host or "")
+    except ValueError:
+        return False
+    return True
 
 
 def _redact_session(session_id: str | None) -> str:
@@ -103,6 +130,12 @@ class Ubus:
         self._session_created_internally = False
         self._connect_lock = asyncio.Lock()
         self._last_relogin = -RELOGIN_MIN_INTERVAL
+        try:
+            self._url = URL(url)
+        except (TypeError, ValueError):
+            self._url = None
+        self._address_checked = float("-inf")
+        self._using_address: str | None = None
 
     def set_session(self, session):
         """Set the aiohttp session to use."""
@@ -161,6 +194,49 @@ class Ubus:
                 results = await self._batch_call(list(rpcs))
         return results
 
+    def _target(self, address: str | None) -> tuple[str, dict[str, str] | None]:
+        """URL and headers for a request, to the host name or to a known address of it."""
+        if address is None or self._url is None:
+            return self.url, None
+        host = f"[{address}]" if ":" in address else address
+        host_header = self._url.raw_host + (f":{self._url.port}" if self._url.explicit_port else "")
+        return str(self._url.with_host(host.strip("[]"))), {"Host": host_header}
+
+    async def _fallback_address(self) -> str | None:
+        """Address to use when the host name did not resolve: the system resolver, else the last known one."""
+        host = self._url.host if self._url is not None else None
+        if not host or _is_ip_literal(host):
+            return None
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+            addresses = [i[4][0] for i in infos]
+            address = next((a for a in addresses if ":" not in a), addresses[0] if addresses else None)
+            if address:
+                return address
+        except (OSError, socket.gaierror):
+            pass
+        return KNOWN_ADDRESSES.get(host)
+
+    async def _remember_address(self) -> None:
+        """Note the address the host name resolves to (at most every 10 minutes)."""
+        host = self._url.host if self._url is not None else None
+        if not host or _is_ip_literal(host) or time.monotonic() - self._address_checked < _ADDRESS_RECHECK:
+            return
+        self._address_checked = time.monotonic()
+        try:
+            infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
+        except (OSError, socket.gaierror):
+            return
+        addresses = [i[4][0] for i in infos]
+        address = next((a for a in addresses if ":" not in a), addresses[0] if addresses else None)
+        if address and KNOWN_ADDRESSES.get(host) != address:
+            KNOWN_ADDRESSES[host] = address
+            for listener in list(ADDRESS_LISTENERS):
+                try:
+                    listener(host, address)
+                except Exception:  # noqa: BLE001 - a listener must not break a request
+                    _LOGGER.debug("Address listener failed", exc_info=True)
+
     async def _relogin_after_access_denied(self) -> bool:
         """Log in again after rpcd refused a call, at most once per interval.
 
@@ -213,17 +289,34 @@ class Ubus:
 
         response = None
         retries_left = 5
+        address = None
         while retries_left > 0:
             try:
+                url, headers = self._target(address)
+                extra = {"headers": headers} if headers else {}
                 response = await self.session.post(
-                    url=self.url,
+                    url=url,
+                    **extra,
                     server_hostname=self.hostname,
                     data=json.dumps(rpc_calls),
                     timeout=self.timeout,
                     verify_ssl=self.verify,
                 )
+                if address is None:
+                    if self._using_address:
+                        _LOGGER.info("Name resolution for %s works again", self._url.host)
+                        self._using_address = None
+                    await self._remember_address()
                 break
             except aiohttp.ClientConnectionError as e:
+                if address is None and _is_name_resolution_error(e) and (address := await self._fallback_address()):
+                    if self._using_address != address:
+                        _LOGGER.warning(
+                            "Name resolution for %s failed (%s); using its last known address until it works again",
+                            self._url.host, e,
+                        )
+                        self._using_address = address
+                    continue
                 _LOGGER.warning("Connection error when calling API: %s", e)
                 retries_left -= 1
                 if retries_left == 0:

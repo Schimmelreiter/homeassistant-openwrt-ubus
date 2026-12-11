@@ -18,8 +18,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
+from .Ubus import interface as ubus_interface
 from .Ubus.const import API_DEF_TIMEOUT
 from .const import (
     CONF_DHCP_SOFTWARE,
@@ -183,9 +185,33 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     return True
 
 
+async def _async_load_known_addresses(hass: HomeAssistant) -> None:
+    """Load the last known router addresses and keep them saved (once per Home Assistant run).
+
+    They let the integration reach a router or AP by its last address while its
+    host name does not resolve, for example after Home Assistant's DNS plugin lost
+    the router as upstream and answers NXDOMAIN for local names.
+    """
+    if hass.data[DOMAIN].get("known_addresses_store") is not None:
+        return
+    store: Store[dict[str, str]] = Store(hass, 1, f"{DOMAIN}.known_addresses")
+    hass.data[DOMAIN]["known_addresses_store"] = store
+    stored = await store.async_load() or {}
+    for host, address in stored.items():
+        ubus_interface.KNOWN_ADDRESSES.setdefault(host, address)
+
+    def _learned(host: str, address: str) -> None:
+        hass.loop.call_soon_threadsafe(
+            store.async_delay_save, lambda: dict(ubus_interface.KNOWN_ADDRESSES), 10
+        )
+
+    ubus_interface.ADDRESS_LISTENERS.append(_learned)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up openwrt ubus from a config entry."""
     hass.data.setdefault(DOMAIN, {})
+    await _async_load_known_addresses(hass)
 
     # Backward compatibility: preserve pre-toggle behavior for legacy entries.
     # New entries get an explicit value from config flow (default off).
