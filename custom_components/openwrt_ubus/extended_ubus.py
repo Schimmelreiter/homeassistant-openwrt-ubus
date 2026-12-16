@@ -145,6 +145,79 @@ class ExtendedUbus(Ubus):
 
     # --- ETH SENSOR DEBUG/ERROR LOGGING PATCH ---
 
+    async def file_write(self, path: str, data: str):
+        """Write a file through ubus file.write (e.g. a /sys/class/leds attribute)."""
+        return await self.api_call(API_RPC_CALL, API_SUBSYS_FILE, "write", {API_PARAM_PATH: path, "data": data})
+
+    async def get_leds(self) -> dict:
+        """Return the router's LEDs: ``{name: {"brightness", "max_brightness", "trigger"}}``.
+
+        The trigger file lists every trigger with the active one in brackets.
+        """
+        listing = await self.api_call(API_RPC_CALL, API_SUBSYS_FILE, "list", {API_PARAM_PATH: "/sys/class/leds"})
+        leds: dict = {}
+        for item in (listing or {}).get("entries", []):
+            name = item.get("name")
+            if not name:
+                continue
+            values = {}
+            for attr in ("brightness", "max_brightness", "trigger"):
+                try:
+                    result = await self.file_read(f"/sys/class/leds/{name}/{attr}")
+                except Exception:  # noqa: BLE001 - an LED without the attribute
+                    continue
+                values[attr] = str((result or {}).get("data", "")).strip()
+            match = re.search(r"\[([^\]]+)\]", values.get("trigger", ""))
+            try:
+                leds[name] = {
+                    "brightness": int(values.get("brightness") or 0),
+                    "max_brightness": int(values.get("max_brightness") or 255) or 255,
+                    "trigger": match.group(1) if match else "none",
+                }
+            except ValueError:
+                continue
+        return leds
+
+    async def set_led(self, name: str, on: bool, trigger: str | None = None, max_brightness: int = 255) -> None:
+        """Switch an LED: off is trigger none and brightness 0; on restores its trigger.
+
+        This changes the running state only; the LED configuration in /etc/config/system
+        applies again after a reboot.
+        """
+        base = f"/sys/class/leds/{name}"
+        if not on:
+            await self.file_write(f"{base}/trigger", "none")
+            await self.file_write(f"{base}/brightness", "0")
+            return
+        await self.file_write(f"{base}/trigger", trigger or "default-on")
+        if not trigger or trigger in ("none", "default-on"):
+            await self.file_write(f"{base}/brightness", str(max_brightness))
+
+    async def get_wifi_networks(self) -> dict:
+        """Return the configured wireless networks (wifi-iface sections) with their radio's band.
+
+        ``{section: {"ssid", "mode", "disabled", "radio", "band"}}``
+        """
+        ifaces = ((await self.get_uci_config("wireless", "wifi-iface")) or {}).get("values") or {}
+        radios = ((await self.get_uci_config("wireless", "wifi-device")) or {}).get("values") or {}
+        networks = {}
+        for section, values in ifaces.items():
+            radio = values.get("device", "")
+            networks[section] = {
+                "ssid": values.get("ssid", section),
+                "mode": values.get("mode", "ap"),
+                "disabled": str(values.get("disabled", "0")) == "1",
+                "radio": radio,
+                "band": (radios.get(radio) or {}).get("band", ""),
+            }
+        return networks
+
+    async def set_wifi_network_enabled(self, section: str, enabled: bool) -> None:
+        """Enable or disable a wireless network and reload the wifi."""
+        await self.uci_set_option("wireless", section, "disabled", "0" if enabled else "1")
+        await self.uci_commit_config("wireless")
+        await self.file_exec("/sbin/wifi", ["reload"])
+
     async def get_vnstat_traffic(self) -> dict:
         """Return today's and this month's traffic per interface from vnstat.
 

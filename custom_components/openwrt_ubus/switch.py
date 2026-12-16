@@ -29,6 +29,7 @@ from .const import (
     API_METHOD_INIT,
 )
 from .shared_data_manager import SharedDataUpdateCoordinator
+from .wifi_switch import async_setup_wifi_switches
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     """Set up switch entities from a config entry."""
+    await async_setup_wifi_switches(hass, entry, async_add_entities)
 
     # Check if service controls are enabled
     if not entry.data.get(CONF_ENABLE_SERVICE_CONTROLS, False):

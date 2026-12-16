@@ -122,7 +122,9 @@ class SharedUbusDataManager:
             "network_devices": timedelta(seconds=system_timeout),  # Native system.* call, OK at system_timeout
             "wired_devices": _file_throttle,  # file.exec ip neigh ×2
             "nlbwmon_top_hosts": _file_throttle,  # file.exec nlbwmon
-            "vnstat": timedelta(minutes=5),  # file.exec vnstat ×2; vnstatd itself saves every few minutes
+            "vnstat": timedelta(minutes=5),
+            "leds": timedelta(minutes=5),
+            "wifi_networks": timedelta(minutes=2),  # uci get wireless ×2  # file.list + 3 file.read per LED  # file.exec vnstat ×2; vnstatd itself saves every few minutes
         }
         self._update_locks: Dict[str, asyncio.Lock] = {key: asyncio.Lock() for key in self._update_intervals}
 
@@ -857,6 +859,22 @@ class SharedUbusDataManager:
             _LOGGER.error("Error fetching wired devices: %s", exc, exc_info=True)
             return {"wired_devices": {}}
 
+    async def _fetch_wifi_networks(self) -> Dict[str, Any]:
+        """Fetch the configured wireless networks."""
+        client = await self._get_ubus_client()
+        try:
+            return {"wifi_networks": await client.get_wifi_networks()}
+        except Exception as exc:
+            raise UpdateFailed(f"Error fetching wireless networks: {exc}") from exc
+
+    async def _fetch_leds(self) -> Dict[str, Any]:
+        """Fetch the state of the router's LEDs."""
+        client = await self._get_ubus_client()
+        try:
+            return {"leds": await client.get_leds()}
+        except Exception as exc:
+            raise UpdateFailed(f"Error fetching LEDs: {exc}") from exc
+
     async def _fetch_vnstat(self) -> Dict[str, Any]:
         """Fetch today's and this month's traffic per interface from vnstat."""
         client = await self._get_ubus_client()
@@ -1125,6 +1143,10 @@ class SharedUbusDataManager:
                     data = await self._fetch_nlbwmon_top_hosts()
                 elif data_type == "vnstat":
                     data = await self._fetch_vnstat()
+                elif data_type == "leds":
+                    data = await self._fetch_leds()
+                elif data_type == "wifi_networks":
+                    data = await self._fetch_wifi_networks()
                 else:
                     # Defensive: This should not happen due to the check above, but log just in case
                     _LOGGER.error(
