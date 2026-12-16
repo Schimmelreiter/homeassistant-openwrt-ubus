@@ -78,7 +78,8 @@ async def test_kick_device_gets_the_hostname_from_the_dhcp_router(hass) -> None:
     assert info["name"] == "rollade"
 
 
-async def test_kick_device_without_any_name_sets_none(hass) -> None:
+async def test_kick_device_without_any_name_is_named_by_its_mac(hass) -> None:
+    """Without a DHCP name the device is named by its MAC, never "OpenWrt ubus <AP>"."""
     hass.data.setdefault(DOMAIN, {})
     info = _kick(hass, MAC.replace(":", "")).device_info
-    assert "name" not in info
+    assert info["name"] == MAC.upper()

@@ -18,7 +18,6 @@ from homeassistant.const import (
     UnitOfInformation,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -26,7 +25,6 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 
-from ..device_link import via_device_id, with_via_device
 from ..const import (
     DOMAIN,
     CONF_SYSTEM_SENSOR_TIMEOUT,
@@ -155,16 +153,6 @@ async def async_setup_entry(
     # Fetch initial data
     await coordinator.async_config_entry_first_refresh()
 
-    host = coordinator.data_manager.entry.data[CONF_HOST]
-    device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, f"{host}_eth")},
-        name=f"{host} Network Interfaces",
-        manufacturer="OpenWrt",
-        via_device_id=via_device_id(hass, entry.entry_id, host),  # Link to main router device
-    )
-
     entities = []
 
     # Get the network devices from coordinator data
@@ -234,21 +222,14 @@ class NetworkInterfaceSensor(CoordinatorEntity, SensorEntity):
         self._device_name = device_name
 
     @property
+    def name(self) -> str:
+        """Return the name: the interface, then what is measured, on the router device."""
+        return f"{self._device_name} {self.entity_description.name}"
+
+    @property
     def device_info(self) -> DeviceInfo:
-        """Return device info - a device for each network interface, linked to the interfaces device."""
-        return DeviceInfo(
-            **with_via_device(
-                {
-                    "identifiers": {(DOMAIN, f"{self._host}_{self._device_name}")},
-                    "name": f"{self._device_name}",
-                    "manufacturer": "OpenWrt",
-                    "model": self._get_device_type(),
-                },
-                self.hass,
-                self.coordinator.data_manager.entry.entry_id,
-                f"{self._host}_eth",
-            )
-        )
+        """Return device info: the interfaces are part of the router device."""
+        return DeviceInfo(identifiers={(DOMAIN, self._host)})
 
     def _get_device_type(self) -> str:
         """Get device type from coordinator data."""

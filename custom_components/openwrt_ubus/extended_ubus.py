@@ -1,5 +1,6 @@
 """Extended Ubus client with specific OpenWrt functionality."""
 
+import json
 import logging
 import re
 
@@ -143,6 +144,35 @@ class ExtendedUbus(Ubus):
         )
 
     # --- ETH SENSOR DEBUG/ERROR LOGGING PATCH ---
+
+    async def get_vnstat_traffic(self) -> dict:
+        """Return today's and this month's traffic per interface from vnstat.
+
+        ``{"br-lan": {"day": {"rx": bytes, "tx": bytes, "date": "2026-12-16"},
+        "month": {"rx": ..., "tx": ..., "date": "2026-12"}}}``
+        """
+        traffic: dict = {}
+        for period, mode in (("day", "d"), ("month", "m")):
+            result = await self.file_exec("/usr/bin/vnstat", ["--json", mode, "1"])
+            stdout = result.get("stdout", "") if isinstance(result, dict) else ""
+            if not stdout:
+                continue
+            for interface in json.loads(stdout).get("interfaces", []):
+                name = interface.get("name")
+                entries = (interface.get("traffic") or {}).get(period) or []
+                if not name or not entries:
+                    continue
+                latest = entries[-1]
+                date = latest.get("date") or {}
+                stamp = f"{date.get('year', 0):04d}-{date.get('month', 0):02d}"
+                if period == "day":
+                    stamp += f"-{date.get('day', 0):02d}"
+                traffic.setdefault(name, {})[period] = {
+                    "rx": int(latest.get("rx") or 0),
+                    "tx": int(latest.get("tx") or 0),
+                    "date": stamp,
+                }
+        return traffic
 
     async def get_eth_sensor_coordinator(self, eth_sensor_id):
         """

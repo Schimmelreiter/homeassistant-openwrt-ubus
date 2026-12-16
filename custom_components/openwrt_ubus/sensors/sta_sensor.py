@@ -25,6 +25,7 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 
+from ..naming import client_name, client_owner_entry_id
 from ..device_link import with_via_device
 from ..const import (
     DOMAIN,
@@ -480,6 +481,17 @@ async def async_setup_entry(
             return
 
         device_stats = coordinator.data["device_statistics"]
+        if tracking_method == "uniqueid":
+            # One entry owns all client devices (a device belongs to one config
+            # entry): it creates the sensors of the clients every router sees.
+            if client_owner_entry_id(hass) != entry.entry_id:
+                return
+            merged = {}
+            for other in hass.data[DOMAIN].get("sta_sensor_coordinators", {}).values():
+                if other is not coordinator:
+                    merged.update((other.data or {}).get("device_statistics") or {})
+            merged.update(device_stats)
+            device_stats = merged
         current_devices = set(device_stats.keys())
 
         # Filter enabled devices
@@ -734,8 +746,6 @@ class DeviceStatisticsSensor(CoordinatorEntity, SensorEntity):
         device_info_dict = {
             "identifiers": {(DOMAIN, self._mac_address)},
             "name": self._get_device_name(),
-            "manufacturer": "Unknown",
-            "model": "WiFi Device",
             "connections": {("mac", self._mac_address)},
         }
 
@@ -747,23 +757,9 @@ class DeviceStatisticsSensor(CoordinatorEntity, SensorEntity):
         return DeviceInfo(**device_info_dict)
 
     def _get_device_name(self) -> str:
-        """Get the device name from coordinator data or fallback to MAC."""
-        if device_data := self._device_data():
-            hostname = device_data.get("hostname")
-
-            # Show hostname if available and meaningful
-            if hostname and hostname != self._mac_address and hostname != self._mac_address.upper() and hostname != "*":
-                # If hostname looks like a domain name, use it directly
-                if "." in hostname:
-                    return hostname.split(".")[0]
-                else:
-                    return hostname
-            else:
-                # Try to show IP address if hostname not available
-                ip_address = device_data.get("ip_address", "")
-                if ip_address and ip_address != "Unknown IP":
-                    return ip_address
-        return self._mac_address.replace(":", "")
+        """Readable device name: DHCP name from any router, else hostname, else MAC."""
+        device_data = self._device_data() or {}
+        return client_name(getattr(self, "hass", None), self._mac_address, [device_data.get("hostname")])
 
     @property
     def available(self) -> bool:

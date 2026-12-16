@@ -122,6 +122,7 @@ class SharedUbusDataManager:
             "network_devices": timedelta(seconds=system_timeout),  # Native system.* call, OK at system_timeout
             "wired_devices": _file_throttle,  # file.exec ip neigh ×2
             "nlbwmon_top_hosts": _file_throttle,  # file.exec nlbwmon
+            "vnstat": timedelta(minutes=5),  # file.exec vnstat ×2; vnstatd itself saves every few minutes
         }
         self._update_locks: Dict[str, asyncio.Lock] = {key: asyncio.Lock() for key in self._update_intervals}
 
@@ -856,6 +857,14 @@ class SharedUbusDataManager:
             _LOGGER.error("Error fetching wired devices: %s", exc, exc_info=True)
             return {"wired_devices": {}}
 
+    async def _fetch_vnstat(self) -> Dict[str, Any]:
+        """Fetch today's and this month's traffic per interface from vnstat."""
+        client = await self._get_ubus_client()
+        try:
+            return {"vnstat": await client.get_vnstat_traffic()}
+        except Exception as exc:
+            raise UpdateFailed(f"Error fetching vnstat traffic: {exc}") from exc
+
     async def _fetch_nlbwmon_top_hosts(self) -> Dict[str, Any]:
         """Fetch top hosts by bandwidth usage using nlbwmon."""
         import json
@@ -1114,6 +1123,8 @@ class SharedUbusDataManager:
                     data = await self._fetch_wired_devices()
                 elif data_type == "nlbwmon_top_hosts":
                     data = await self._fetch_nlbwmon_top_hosts()
+                elif data_type == "vnstat":
+                    data = await self._fetch_vnstat()
                 else:
                     # Defensive: This should not happen due to the check above, but log just in case
                     _LOGGER.error(

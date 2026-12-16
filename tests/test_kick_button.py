@@ -109,37 +109,48 @@ async def test_button_available_although_own_hostapd_is_down(hass) -> None:
     assert button.available is True
 
 
-async def test_second_router_does_not_add_a_duplicate_button(hass, monkeypatch) -> None:
-    """With uniqueid tracking only the first router adds a device's button."""
+def _setup_two_routers(monkeypatch, owner: str, seen_on: str):
     from custom_components.openwrt_ubus.buttons import device_kick_button as module
 
     async def _no_migration(*_args):
         return None
 
     monkeypatch.setattr(module, "_migrate_kick_button_unique_ids", _no_migration)
+    monkeypatch.setattr(module, "client_owner_entry_id", lambda _hass: f"entry_{owner}")
 
     def _fake_coordinator(_hass, data_manager, _types, _name, _interval):
         coordinator = MagicMock()
-        coordinator.data = {
-            "device_statistics": {MAC: {"connected": True, "ap_device": "phy0-ap0", "hostname": "boiler"}},
-            "hostapd_available": True,
-        }
+        stats = {}
+        if data_manager.entry.data["host"] == seen_on:
+            stats[MAC] = {"connected": True, "ap_device": "phy0-ap0", "hostname": "boiler"}
+        coordinator.data = {"device_statistics": stats, "hostapd_available": True}
         coordinator.data_manager = data_manager
         coordinator.async_config_entry_first_refresh = AsyncMock()
         return coordinator
 
     monkeypatch.setattr(module, "SharedDataUpdateCoordinator", _fake_coordinator)
+    return module
 
+
+async def _add_for(hass, module, hosts):
     added: dict[str, list] = {}
-    for host in ("a.home", "b.home"):
+    for host in hosts:
         entry = SimpleNamespace(entry_id=f"entry_{host}", data={"host": host, "tracking_method": "uniqueid"})
         hass.data.setdefault(DOMAIN, {})[f"data_manager_{entry.entry_id}"] = SimpleNamespace(entry=entry)
         added[host] = []
         await module.async_setup_entry(hass, entry, lambda entities, h=host: added[h].extend(entities))
+    return added
 
-    assert len(added["a.home"]) == 1
+
+async def test_only_the_owner_entry_adds_kick_buttons(hass, monkeypatch) -> None:
+    """With uniqueid tracking the owner entry adds the buttons, another router none."""
+    module = _setup_two_routers(monkeypatch, owner="a.home", seen_on="b.home")
+    added = await _add_for(hass, module, ("b.home", "a.home"))
+
     assert added["b.home"] == []
-    assert hass.data[DOMAIN]["live_kick_buttons"] == {MAC.replace(":", "_"): "entry_a.home"}
+    # The owner adds the button of a client it only knows through the other router.
+    assert [button.unique_id for button in added["a.home"]] == [f"{DOMAIN}_{MAC.replace(':', '_')}_kick"]
+    assert added["a.home"][0].name == "Kick"
 
 
 async def test_device_tracker_coordinators_are_not_used_for_the_lookup(hass) -> None:
@@ -172,6 +183,7 @@ async def test_device_that_comes_back_does_not_add_a_second_button(hass, monkeyp
         return None
 
     monkeypatch.setattr(module, "_migrate_kick_button_unique_ids", _no_migration)
+    monkeypatch.setattr(module, "client_owner_entry_id", lambda _hass: "entry_a.home")
     present = {MAC: {"connected": True, "ap_device": "phy0-ap0", "hostname": "boiler"}}
     coordinators = []
 

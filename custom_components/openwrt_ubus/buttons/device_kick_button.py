@@ -14,6 +14,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers import entity_registry as er
 from homeassistant.exceptions import HomeAssistantError
 
+from ..naming import client_name, client_owner_entry_id
 from ..device_link import with_via_device
 from ..const import DOMAIN, CONF_TRACKING_METHOD, DEFAULT_TRACKING_METHOD
 from ..shared_data_manager import SharedDataUpdateCoordinator
@@ -185,6 +186,21 @@ async def async_setup_entry(
         hostapd_available = coordinator.data.get("hostapd_available", False)
         ap_info_data = coordinator.data.get("ap_info", {})
         device_statistics = coordinator.data.get("device_statistics", {})
+
+        # With uniqueid tracking one entry owns every client device (a device belongs
+        # to exactly one config entry), so that entry creates the kick buttons of the
+        # clients of every router; the button kicks on whichever router the client is
+        # connected to.
+        if tracking_method == "uniqueid":
+            if client_owner_entry_id(hass) != entry.entry_id:
+                return
+            merged: dict = {}
+            others = hass.data.get(DOMAIN, {}).get("device_kick_coordinators", {})
+            for other in [*others.values(), coordinator]:
+                for mac, info in ((other.data or {}).get("device_statistics") or {}).items():
+                    if isinstance(info, dict) and (mac not in merged or info.get("connected")):
+                        merged[mac] = info
+            device_statistics = merged
 
         # Get host for unique ID generation
         host = entry.data["host"]
@@ -382,29 +398,12 @@ class DeviceKickButton(CoordinatorEntity[SharedDataUpdateCoordinator], ButtonEnt
         return self._find_device()[0]
 
     def _device_name(self, device_info: dict) -> str | None:
-        """Name of the device: its DHCP/ethers hostname from any router, else its IP.
+        """Name of the device: its DHCP/ethers hostname from any router, else the MAC.
 
         An access point has no DHCP leases, so its own data only holds the MAC as
         hostname; the router that serves DHCP knows the real name.
         """
-        mac_upper = self._device_mac.upper()
-        plain = {mac_upper, mac_upper.replace(":", ""), self._device_mac, self._device_mac.replace(":", ""), "*", ""}
-        candidates = [device_info.get("hostname")]
-        hass = getattr(self, "hass", None)
-        if hass is not None:
-            for key, manager in hass.data.get(DOMAIN, {}).items():
-                if str(key).startswith("data_manager_"):
-                    known = (getattr(manager, "_mac2name_cache", None) or {}).get(mac_upper) or {}
-                    candidates.append(known.get("hostname"))
-        for name in candidates:
-            if name and str(name) not in plain:
-                return str(name).split(".")[0] if "." in str(name) else str(name)
-        if self._initial_device_name and str(self._initial_device_name) not in plain and not str(self._initial_device_name).startswith("Device "):
-            return str(self._initial_device_name)
-        ip_address = device_info.get("ip_address")
-        if ip_address and ip_address != "Unknown IP":
-            return ip_address
-        return None
+        return client_name(getattr(self, "hass", None), self._device_mac, [device_info.get("hostname"), self._initial_device_name])
 
     @staticmethod
     def _host_of(coordinator: SharedDataUpdateCoordinator) -> str:
@@ -446,7 +445,9 @@ class DeviceKickButton(CoordinatorEntity[SharedDataUpdateCoordinator], ButtonEnt
 
     @property
     def name(self) -> str:
-        """Return the name of the button using SSID."""
+        """Return the name of the button; the device it sits on names the client."""
+        if self._tracking_method == "uniqueid":
+            return "Kick"
         device_info = self._get_device_info()
         device_name = device_info.get("hostname", self._initial_device_name)
         ap_ssid = device_info.get("ap_ssid", "Unknown Network")

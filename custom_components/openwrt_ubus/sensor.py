@@ -32,6 +32,7 @@ from .sensors import (
     eth_sensor,
     mwan3_sensor,
     nlbwmon_sensor,
+    vnstat_sensor,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -79,6 +80,13 @@ SENSOR_MODULES = [
         "config_key": CONF_ENABLE_NLBWMON_SENSORS,
         "default": DEFAULT_ENABLE_NLBWMON_SENSORS,
         "name": "nlbwmon_sensor",
+    },
+    {
+        # Created only where vnstat is installed (availability check at setup)
+        "module": vnstat_sensor,
+        "config_key": "enable_vnstat_sensors",
+        "default": True,
+        "name": "vnstat_sensor",
     },
 ]
 

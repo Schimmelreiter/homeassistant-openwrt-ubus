@@ -21,7 +21,7 @@ from homeassistant.const import (
     PERCENTAGE,
 )
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import device_registry as dr, entity_registry as er
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
@@ -29,7 +29,7 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 
-from ..device_link import via_device_id, with_via_device
+from ..device_link import with_via_device
 from ..const import (
     DOMAIN,
     CONF_AP_SENSOR_TIMEOUT,
@@ -38,6 +38,27 @@ from ..const import (
 from ..shared_data_manager import SharedDataUpdateCoordinator
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def radio_name(host: str, ap_device: str, ap_data: dict) -> str:
+    """Name of a radio: router, band and network name, e.g. "WLAN-AP-SZ 5 GHz Home"."""
+    router = str(host).split(".")[0]
+    band = ""
+    try:
+        freq = float(str(ap_data.get("frequency", "")).split()[0])
+        if freq > 100:  # MHz
+            freq = freq / 1000
+        band = "2,4 GHz" if freq < 3 else "5 GHz" if freq < 5.9 else "6 GHz"
+    except (ValueError, IndexError):
+        band = ""
+    mode = str(ap_data.get("mode", "")).lower()
+    if "client" in mode or "sta" in ap_device.split("-")[-1]:
+        role = "Client"
+    else:
+        role = ap_data.get("ssid") or ""
+    parts = [router, band, role] if band or role else [router, ap_device]
+    return " ".join(p for p in parts if p)
+
 
 SCAN_INTERVAL = timedelta(seconds=60)  # AP info doesn't change frequently
 
@@ -376,16 +397,6 @@ async def async_setup_entry(
     # Perform first refresh
     await coordinator.async_config_entry_first_refresh()
 
-    host = coordinator.data_manager.entry.data[CONF_HOST]
-    device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, f"{host}_ap")},
-        name=f"{host} Access Points",
-        manufacturer="OpenWrt",
-        via_device_id=via_device_id(hass, entry.entry_id, host),  # Link to main router device
-    )
-
     # Add the single "Total Wireless Clients" sensor on the hub device
     async_add_entities([TotalWirelessClientsSensor(coordinator)], True)
 
@@ -443,30 +454,19 @@ class ApSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return device info to link this sensor to a device."""
-        # Get device name from AP data if available
-        device_name = f"AP {self.ap_device}"
-        if (
-            self.coordinator.data
-            and "ap_info" in self.coordinator.data
-            and self.ap_device in self.coordinator.data["ap_info"]
-        ):
-            ap_data = self.coordinator.data["ap_info"][self.ap_device]
-            if "device_name" in ap_data:
-                device_name = ap_data["device_name"]
-
-        # Create a device for each AP interface
+        """Return device info: one device per radio, part of the router device."""
+        ap_data = ((self.coordinator.data or {}).get("ap_info") or {}).get(self.ap_device) or {}
         return DeviceInfo(
             **with_via_device(
                 {
                     "identifiers": {(DOMAIN, f"{self._host}_ap_{self.ap_device}")},
-                    "name": device_name,
+                    "name": radio_name(self._host, self.ap_device, ap_data),
                     "manufacturer": "OpenWrt",
                     "model": "Access Point",
                 },
                 self.hass,
                 self.coordinator.data_manager.entry.entry_id,
-                f"{self._host}_ap",
+                self._host,
             )
         )
 
@@ -598,10 +598,8 @@ class TotalWirelessClientsSensor(CoordinatorEntity, SensorEntity):
 
     @property
     def device_info(self) -> DeviceInfo:
-        """Return the hub 'Access Points' device so the entity appears there."""
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{self._host}_ap")},
-        )
+        """Return the router device, which the radios are part of."""
+        return DeviceInfo(identifiers={(DOMAIN, self._host)})
 
     @property
     def available(self) -> bool:

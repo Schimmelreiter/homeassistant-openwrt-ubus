@@ -16,7 +16,6 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import UnitOfTime, CONF_HOST
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.device_registry import DeviceInfo
-from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers import entity_registry as er
@@ -24,15 +23,10 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 
-from ..device_link import via_device_id
 from ..const import (
     DOMAIN,
-    CONF_USE_HTTPS,
-    CONF_PORT,
-    DEFAULT_USE_HTTPS,
     CONF_MWAN3_SENSOR_TIMEOUT,
     DEFAULT_MWAN3_SENSOR_TIMEOUT,
-    build_configuration_url,
 )
 from ..shared_data_manager import SharedDataUpdateCoordinator
 
@@ -325,16 +319,6 @@ async def async_setup_entry(
     # Fetch initial data to potentially create initial entities
     await coordinator.async_config_entry_first_refresh()
 
-    host = coordinator.data_manager.entry.data[CONF_HOST]
-    device_registry = dr.async_get(hass)
-    device_registry.async_get_or_create(
-        config_entry_id=entry.entry_id,
-        identifiers={(DOMAIN, f"{host}_mwan3")},
-        name=f"{host} MWAN3 Interfaces and Policies",
-        manufacturer="OpenWrt",
-        via_device_id=via_device_id(hass, entry.entry_id, host),  # Link to main router device
-    )
-
     # Create initial entities for existing interfaces and policies
     initial_entities = []
 
@@ -408,21 +392,14 @@ class MWAN3InterfaceSensor(CoordinatorEntity, SensorEntity):
         self._attr_has_entity_name = True
 
     @property
+    def name(self) -> str:
+        """Return the name: the mwan3 interface, then what is measured, on the router device."""
+        return f"MWAN3 {self._interface} {self.entity_description.name}"
+
+    @property
     def device_info(self) -> DeviceInfo:
-        """Return device info for the MWAN3 interface device."""
-        # Create a separate device for each MWAN3 interface
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{self._host}_mwan3_intf_{self._interface}")},
-            name=f"MWAN3 Interface {self._interface} ({self._host})",
-            manufacturer="OpenWrt",
-            model="MWAN3 Interface",
-            configuration_url=build_configuration_url(
-                self._host,
-                self.coordinator.data_manager.entry.data.get(CONF_USE_HTTPS, DEFAULT_USE_HTTPS),
-                self.coordinator.data_manager.entry.data.get(CONF_PORT),
-            ),
-            via_device_id=via_device_id(self.hass, self.coordinator.data_manager.entry.entry_id, f"{self._host}_mwan3"),
-        )
+        """Return device info: mwan3 is part of the router device."""
+        return DeviceInfo(identifiers={(DOMAIN, self._host)})
 
     @property
     def native_value(self) -> Any:
@@ -564,21 +541,14 @@ class MWAN3PolicySensor(CoordinatorEntity, SensorEntity):
         self._attr_has_entity_name = True
 
     @property
+    def name(self) -> str:
+        """Return the name: the mwan3 policy, then what is measured, on the router device."""
+        return f"MWAN3 {self._policy} {self.entity_description.name}"
+
+    @property
     def device_info(self) -> DeviceInfo:
-        """Return device info for the MWAN3 policy device."""
-        # Create a separate device for each MWAN3 policy
-        return DeviceInfo(
-            identifiers={(DOMAIN, f"{self._host}_mwan3_policy_{self._policy}")},
-            name=f"MWAN3 Policy {self._policy} ({self._host})",
-            manufacturer="OpenWrt",
-            model="MWAN3 Policy",
-            configuration_url=build_configuration_url(
-                self._host,
-                self.coordinator.data_manager.entry.data.get(CONF_USE_HTTPS, DEFAULT_USE_HTTPS),
-                self.coordinator.data_manager.entry.data.get(CONF_PORT),
-            ),
-            via_device_id=via_device_id(self.hass, self.coordinator.data_manager.entry.entry_id, f"{self._host}_mwan3"),
-        )
+        """Return device info: mwan3 is part of the router device."""
+        return DeviceInfo(identifiers={(DOMAIN, self._host)})
 
     @property
     def native_value(self) -> Any:

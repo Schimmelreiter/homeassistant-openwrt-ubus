@@ -14,7 +14,9 @@ from homeassistant.const import (
     CONF_IP_ADDRESS,
     CONF_VERIFY_SSL,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.event import async_call_later
+from homeassistant.helpers.start import async_at_started
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -22,6 +24,8 @@ from homeassistant.helpers.storage import Store
 from homeassistant.helpers.typing import ConfigType
 
 from .Ubus import interface as ubus_interface
+from .device_cleanup import async_move_client_entities, async_remove_empty_devices
+from .naming import client_owner_entry_id
 from .Ubus.const import API_DEF_TIMEOUT
 from .const import (
     CONF_DHCP_SOFTWARE,
@@ -288,7 +292,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         nlbwmon_available = await _check_availability(
             "nlbwmon", lambda: ubus.file_exec("/usr/sbin/nlbw", ["-h"])
         )
+        # Check for vnstat availability/permission and store the result
+        vnstat_available = await _check_availability(
+            "vnstat", lambda: ubus.file_exec("/usr/bin/vnstat", ["--version"])
+        )
         hass.data[DOMAIN].setdefault("availability", {})[entry.entry_id] = {
+            "vnstat": vnstat_available,
             "modem_ctrl": modem_ctrl_available,
             "mwan3": mwan3_available,
             "nlbwmon": nlbwmon_available,
@@ -471,8 +480,23 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # Store the config entry data as a mutable dict
     hass.data[DOMAIN][f"entry_data_{entry.entry_id}"] = dict(entry.data)
 
+    # One device per real device: the owner entry holds every client entity
+    if client_owner_entry_id(hass) == entry.entry_id:
+        async_move_client_entities(hass, entry.entry_id)
+
     # Set up platforms
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+
+    # Devices left empty by the move are removed once every router had time to
+    # register its entities on the new devices.
+    if not hass.data[DOMAIN].get("empty_device_cleanup_scheduled"):
+        hass.data[DOMAIN]["empty_device_cleanup_scheduled"] = True
+
+        @callback
+        def _cleanup_later(_hass: HomeAssistant) -> None:
+            async_call_later(hass, 180, lambda _now: async_remove_empty_devices(hass))
+
+        async_at_started(hass, _cleanup_later)
 
     # Clean up devices for disabled sensors after setting up platforms
     # This ensures devices exist before we try to clean them up

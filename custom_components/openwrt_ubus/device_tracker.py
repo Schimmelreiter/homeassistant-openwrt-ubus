@@ -28,6 +28,7 @@ from homeassistant.helpers.update_coordinator import (
     CoordinatorEntity,
 )
 
+from .naming import client_name
 from .device_link import with_via_device
 from .const import (
     CONF_CONSIDER_HOME,
@@ -600,7 +601,11 @@ class OpenwrtDeviceTracker(CoordinatorEntity, ScannerEntity):
     @property
     def device_info(self) -> DeviceInfo:
         """Return device info with updated device name."""
-        device_name = self._get_device_name()
+        if self._tracking_method == "uniqueid":
+            device_data, _ = self._get_device_data_from_any_coordinator()
+            device_name = client_name(self.hass, self.mac_address, [(device_data or {}).get("hostname")])
+        else:
+            device_name = self._get_device_name()
         device_info_dict = {
             "identifiers": {(DOMAIN, self.mac_address)},
             "name": device_name,
