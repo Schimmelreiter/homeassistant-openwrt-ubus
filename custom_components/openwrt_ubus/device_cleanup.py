@@ -74,17 +74,24 @@ def async_remove_empty_devices(hass: HomeAssistant) -> int:
     ent_reg = er.async_get(hass)
     dev_reg = dr.async_get(hass)
     removed = 0
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        router = (DOMAIN, entry.data.get(CONF_HOST))
-        for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
-            if router in device.identifiers:
-                continue
-            if er.async_entries_for_device(ent_reg, device.id, include_disabled_entities=True):
-                continue
-            if any(child.via_device_id == device.id for child in dev_reg.devices.values()):
-                continue
-            dev_reg.async_remove_device(device.id)
-            removed += 1
+    # Repeat: removing a device (e.g. a port) can leave its former parent (the old
+    # interfaces hub) without children, which then goes in the next round.
+    while True:
+        removed_now = 0
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            router = (DOMAIN, entry.data.get(CONF_HOST))
+            for device in dr.async_entries_for_config_entry(dev_reg, entry.entry_id):
+                if router in device.identifiers:
+                    continue
+                if er.async_entries_for_device(ent_reg, device.id, include_disabled_entities=True):
+                    continue
+                if any(child.via_device_id == device.id for child in dev_reg.devices.values()):
+                    continue
+                dev_reg.async_remove_device(device.id)
+                removed_now += 1
+        removed += removed_now
+        if not removed_now:
+            break
     if removed:
         _LOGGER.info("Removed %d devices of this integration that had no entities left", removed)
     return removed

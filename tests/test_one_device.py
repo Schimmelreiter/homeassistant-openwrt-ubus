@@ -71,6 +71,9 @@ async def test_client_entities_move_to_the_owner_and_empty_devices_go(hass) -> N
     owner_client = dev_reg.async_get_or_create(config_entry_id=router.entry_id, identifiers={(DOMAIN, MAC)})
     ap_client = dev_reg.async_get_or_create(config_entry_id=ap.entry_id, identifiers={(DOMAIN, MAC)})
     old_eth = dev_reg.async_get_or_create(config_entry_id=router.entry_id, identifiers={(DOMAIN, "router.home_eth")})
+    old_port = dev_reg.async_get_or_create(
+        config_entry_id=router.entry_id, identifiers={(DOMAIN, "router.home_lan1")}, via_device_id=old_eth.id
+    )
 
     online = ent_reg.async_get_or_create(
         "sensor", DOMAIN, f"sensor_{MAC}_online", config_entry=router, device_id=owner_client.id
@@ -89,7 +92,9 @@ async def test_client_entities_move_to_the_owner_and_empty_devices_go(hass) -> N
     assert ent_reg.async_get(reboot.entity_id).config_entry_id == ap.entry_id
     assert ent_reg.async_get(online.entity_id).device_id == owner_client.id
 
-    assert async_remove_empty_devices(hass) == 2  # the access point's client copy and the old interfaces hub
+    # The access point's client copy, the old port and then its parent, the interfaces hub
+    assert async_remove_empty_devices(hass) == 3
+    assert dev_reg.async_get(old_port.id) is None
     assert dev_reg.async_get(ap_client.id) is None
     assert dev_reg.async_get(old_eth.id) is None
     assert dev_reg.async_get(owner_client.id) is not None
