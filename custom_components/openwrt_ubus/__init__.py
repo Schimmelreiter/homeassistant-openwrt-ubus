@@ -493,8 +493,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN]["empty_device_cleanup_scheduled"] = True
 
         @callback
+        def _remove_empty_devices(_now) -> None:
+            async_remove_empty_devices(hass)
+
+        @callback
         def _cleanup_later(_hass: HomeAssistant) -> None:
-            async_call_later(hass, 180, lambda _now: async_remove_empty_devices(hass))
+            # A @callback: a plain lambda would run in a worker thread, where the
+            # device registry must not be changed.
+            async_call_later(hass, 180, _remove_empty_devices)
 
         async_at_started(hass, _cleanup_later)
 
