@@ -308,8 +308,13 @@ class Ubus:
                         self._using_address = None
                     await self._remember_address()
                 break
-            except aiohttp.ClientConnectionError as e:
-                if address is None and _is_name_resolution_error(e) and (address := await self._fallback_address()):
+            except asyncio.CancelledError:
+                # Task shutdown is a real cancellation: never swallow it.
+                raise
+            except (aiohttp.ClientConnectionError, asyncio.TimeoutError) as e:
+                # Connection reset and request timeout are transient: retry
+                # (adopted from Desmond-Dong/homeassistant-openwrt-ubus 74fb4a4).
+                if address is None and isinstance(e, aiohttp.ClientConnectionError) and _is_name_resolution_error(e) and (address := await self._fallback_address()):
                     if self._using_address != address:
                         _LOGGER.warning(
                             "Name resolution for %s failed (%s); using its last known address until it works again",
@@ -317,16 +322,16 @@ class Ubus:
                         )
                         self._using_address = address
                     continue
-                _LOGGER.warning("Connection error when calling API: %s", e)
+                _LOGGER.warning("Connection error when calling API: %r", e)
                 retries_left -= 1
                 if retries_left == 0:
-                    raise ConnectionError(f"Failed to connect to API after multiple attempts: {e}")
+                    raise ConnectionError(f"Failed to connect to API after multiple attempts: {e!r}")
                 else:
                     _LOGGER.debug("Retrying API call... (%d retries left)", retries_left)
                     await asyncio.sleep(5-retries_left)  # Brief pause before retrying
             except Exception as e:
-                _LOGGER.error("Unexpected error when calling API: %s", e)
-                raise ConnectionError(f"Unexpected error when calling API: {e}")
+                _LOGGER.error("Unexpected error when calling API: %r", e)
+                raise ConnectionError(f"Unexpected error when calling API: {e!r}")
 
         if response.status != HTTP_STATUS_OK:
             return None
