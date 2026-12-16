@@ -167,6 +167,9 @@ class ExtendedUbus(Ubus):
                 except Exception:  # noqa: BLE001 - an LED without the attribute
                     continue
                 values[attr] = str((result or {}).get("data", "")).strip()
+            if "brightness" not in values:
+                # Not readable (rpcd ACL): unknown, never reported as "off"
+                continue
             match = re.search(r"\[([^\]]+)\]", values.get("trigger", ""))
             try:
                 leds[name] = {
