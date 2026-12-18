@@ -82,3 +82,17 @@ async def test_learns_the_address_and_tells_listeners() -> None:
 async def test_ip_literal_hosts_need_nothing() -> None:
     ubus = Ubus("http://192.0.2.9/ubus", "192.0.2.9", "u", "p", MagicMock(), 5, False)
     assert await ubus._fallback_address() is None
+
+
+async def test_failing_lookup_while_remembering_does_not_fail_the_request() -> None:
+    """Any error from the resolver (not only OSError) is ignored: the request itself worked."""
+    interface.KNOWN_ADDRESSES.clear()
+    ubus = Ubus("http://router.home/ubus", "router.home", "u", "p", MagicMock(), 5, False)
+
+    async def broken(host, port, **kw):
+        raise RuntimeError("resolver unavailable")
+
+    loop = __import__("asyncio").get_running_loop()
+    with patch.object(loop, "getaddrinfo", broken):
+        await ubus._remember_address()
+    assert interface.KNOWN_ADDRESSES == {}

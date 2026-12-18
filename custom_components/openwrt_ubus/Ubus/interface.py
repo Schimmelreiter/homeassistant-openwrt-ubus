@@ -225,7 +225,8 @@ class Ubus:
         self._address_checked = time.monotonic()
         try:
             infos = await asyncio.get_running_loop().getaddrinfo(host, None, type=socket.SOCK_STREAM)
-        except (OSError, socket.gaierror):
+        except Exception:  # noqa: BLE001 - noting the address must never fail a request that succeeded
+            _LOGGER.debug("Could not resolve %s to remember its address", host, exc_info=True)
             return
         addresses = [i[4][0] for i in infos]
         address = next((a for a in addresses if ":" not in a), addresses[0] if addresses else None)
